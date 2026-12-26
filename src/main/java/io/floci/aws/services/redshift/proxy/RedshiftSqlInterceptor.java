@@ -150,11 +150,10 @@ public final class RedshiftSqlInterceptor {
             }
         }
 
-        if (!anyRewritten) {
-            return sql; // nothing matched: hand back the original instance
-        }
-        String joined = String.join(";", statements);
-        return unmaskStringLiterals(joined, literals).trim();
+        String result = anyRewritten
+                ? unmaskStringLiterals(String.join(";", statements), literals).trim()
+                : sql;
+        return RedshiftDateSqlRewriter.rewrite(result);
     }
 
     private static String rewriteTableDdl(String maskedDdl) {
