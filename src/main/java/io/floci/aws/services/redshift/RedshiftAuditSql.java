@@ -303,14 +303,49 @@ public final class RedshiftAuditSql {
     }
 
     private static int skipComment(String sql, int start) {
-        return RedshiftSqlLexing.skipBlockComment(sql, start);
+        int depth = 1;
+        int i = start + 2;
+        while (i < sql.length() && depth > 0) {
+            if (sql.startsWith("/*", i)) {
+                depth++;
+                i += 2;
+            } else if (sql.startsWith("*/", i)) {
+                depth--;
+                i += 2;
+            } else {
+                i++;
+            }
+        }
+        return depth == 0 ? i : -1;
     }
 
     private static int skipQuoted(String sql, int start, char quote, boolean escapes) {
-        return RedshiftSqlLexing.skipQuoted(sql, start, quote, escapes);
+        int i = start + 1;
+        while (i < sql.length()) {
+            char c = sql.charAt(i++);
+            if (escapes && c == '\\' && i < sql.length()) {
+                i++;
+            } else if (c == quote) {
+                if (i >= sql.length() || sql.charAt(i) != quote) {
+                    return i;
+                }
+                i++;
+            }
+        }
+        return i;
     }
 
     private static String dollarDelimiter(String sql, int start) {
-        return RedshiftSqlLexing.dollarDelimiter(sql, start);
+        int i = start + 1;
+        if (i < sql.length() && sql.charAt(i) == '$') {
+            return "$$";
+        }
+        if (i >= sql.length() || !(Character.isLetter(sql.charAt(i)) || sql.charAt(i) == '_')) {
+            return null;
+        }
+        while (i < sql.length() && (Character.isLetterOrDigit(sql.charAt(i)) || sql.charAt(i) == '_')) {
+            i++;
+        }
+        return i < sql.length() && sql.charAt(i) == '$' ? sql.substring(start, i + 1) : null;
     }
 }

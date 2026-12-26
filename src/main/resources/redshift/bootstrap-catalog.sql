@@ -1085,7 +1085,7 @@ $floci$;
 -- 21. Redshift date/time functions: SYSDATE, DATEADD, DATEDIFF
 CREATE OR REPLACE FUNCTION pg_catalog.sysdate()
 RETURNS timestamp without time zone LANGUAGE sql STABLE AS $floci$
-    SELECT (pg_catalog.transaction_timestamp() AT TIME ZONE 'UTC')
+    SELECT pg_catalog.transaction_timestamp()::timestamp without time zone
 $floci$;
 
 CREATE OR REPLACE FUNCTION floci_internal.normalize_datepart(part text)
@@ -1153,9 +1153,34 @@ $floci$;
 
 GRANT EXECUTE ON FUNCTION floci_internal.dateadd_interval(text, bigint) TO PUBLIC;
 
+CREATE OR REPLACE FUNCTION floci_internal.require_time_datepart(datepart text)
+RETURNS text LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
+DECLARE
+    unit text := floci_internal.normalize_datepart(datepart);
+BEGIN
+    IF unit NOT IN ('hour', 'minute', 'second', 'millisecond', 'microsecond') THEN
+        RAISE EXCEPTION 'Datepart "%" is not supported for time', datepart USING ERRCODE = '0A000';
+    END IF;
+    RETURN unit;
+END
+$floci$;
+
+GRANT EXECUTE ON FUNCTION floci_internal.require_time_datepart(text) TO PUBLIC;
+
 CREATE OR REPLACE FUNCTION pg_catalog.dateadd(datepart text, amount bigint, value timestamp without time zone)
-RETURNS timestamp without time zone LANGUAGE sql IMMUTABLE STRICT AS $floci$
-    SELECT value + floci_internal.dateadd_interval(datepart, amount)
+RETURNS timestamp without time zone LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
+DECLARE
+    unit text := floci_internal.normalize_datepart(datepart);
+    result timestamp without time zone := value + floci_internal.dateadd_interval(unit, amount);
+BEGIN
+    -- Adding years to Feb 29 in a non-leap year lands on Mar 1 in Redshift; month, 12 stays Feb 28.
+    IF unit IN ('year', 'decade', 'century', 'millennium')
+            AND EXTRACT(MONTH FROM value) = 2 AND EXTRACT(DAY FROM value) = 29
+            AND EXTRACT(MONTH FROM result) = 2 AND EXTRACT(DAY FROM result) = 28 THEN
+        RETURN result + interval '1 day';
+    END IF;
+    RETURN result;
+END
 $floci$;
 
 CREATE OR REPLACE FUNCTION pg_catalog.dateadd(datepart text, amount bigint, value date)
@@ -1169,32 +1194,28 @@ RETURNS timestamp without time zone LANGUAGE sql IMMUTABLE STRICT AS $floci$
 $floci$;
 
 CREATE OR REPLACE FUNCTION pg_catalog.dateadd(datepart text, amount bigint, value timestamp with time zone)
-RETURNS timestamp with time zone LANGUAGE sql STABLE STRICT AS $floci$
-    SELECT value + floci_internal.dateadd_interval(datepart, amount)
+RETURNS timestamp with time zone LANGUAGE plpgsql STABLE STRICT AS $floci$
+DECLARE
+    unit text := floci_internal.normalize_datepart(datepart);
+    result timestamp with time zone := value + floci_internal.dateadd_interval(unit, amount);
+BEGIN
+    IF unit IN ('year', 'decade', 'century', 'millennium')
+            AND EXTRACT(MONTH FROM value) = 2 AND EXTRACT(DAY FROM value) = 29
+            AND EXTRACT(MONTH FROM result) = 2 AND EXTRACT(DAY FROM result) = 28 THEN
+        RETURN result + interval '1 day';
+    END IF;
+    RETURN result;
+END
 $floci$;
 
 CREATE OR REPLACE FUNCTION pg_catalog.dateadd(datepart text, amount bigint, value time without time zone)
-RETURNS time without time zone LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
-DECLARE
-    unit text := floci_internal.normalize_datepart(datepart);
-BEGIN
-    IF unit NOT IN ('hour', 'minute', 'second', 'millisecond', 'microsecond') THEN
-        RAISE EXCEPTION 'Datepart "%" is not supported for time', datepart USING ERRCODE = '0A000';
-    END IF;
-    RETURN value + floci_internal.dateadd_interval(unit, amount);
-END
+RETURNS time without time zone LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT value + floci_internal.dateadd_interval(floci_internal.require_time_datepart(datepart), amount)
 $floci$;
 
 CREATE OR REPLACE FUNCTION pg_catalog.dateadd(datepart text, amount bigint, value time with time zone)
-RETURNS time with time zone LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
-DECLARE
-    unit text := floci_internal.normalize_datepart(datepart);
-BEGIN
-    IF unit NOT IN ('hour', 'minute', 'second', 'millisecond', 'microsecond') THEN
-        RAISE EXCEPTION 'Datepart "%" is not supported for time', datepart USING ERRCODE = '0A000';
-    END IF;
-    RETURN value + floci_internal.dateadd_interval(unit, amount);
-END
+RETURNS time with time zone LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT value + floci_internal.dateadd_interval(floci_internal.require_time_datepart(datepart), amount)
 $floci$;
 
 CREATE OR REPLACE FUNCTION pg_catalog.datediff(
@@ -1281,54 +1302,22 @@ CREATE OR REPLACE FUNCTION pg_catalog.datediff(
     datepart text,
     start_val time without time zone,
     end_val time without time zone
-) RETURNS bigint LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
-DECLARE
-    unit text := floci_internal.normalize_datepart(datepart);
-BEGIN
-    CASE unit
-        WHEN 'hour' THEN
-            RETURN EXTRACT(HOUR FROM end_val)::bigint - EXTRACT(HOUR FROM start_val)::bigint;
-        WHEN 'minute' THEN
-            RETURN (EXTRACT(HOUR FROM end_val)::bigint * 60 + EXTRACT(MINUTE FROM end_val)::bigint)
-                 - (EXTRACT(HOUR FROM start_val)::bigint * 60 + EXTRACT(MINUTE FROM start_val)::bigint);
-        WHEN 'second' THEN
-            RETURN (EXTRACT(HOUR FROM end_val)::bigint * 3600
-                    + EXTRACT(MINUTE FROM end_val)::bigint * 60
-                    + trunc(EXTRACT(SECOND FROM end_val))::bigint)
-                 - (EXTRACT(HOUR FROM start_val)::bigint * 3600
-                    + EXTRACT(MINUTE FROM start_val)::bigint * 60
-                    + trunc(EXTRACT(SECOND FROM start_val))::bigint);
-        WHEN 'millisecond' THEN
-            RETURN ((EXTRACT(HOUR FROM end_val)::bigint * 60 + EXTRACT(MINUTE FROM end_val)::bigint) * 60000
-                    + trunc(EXTRACT(MILLISECONDS FROM end_val))::bigint)
-                 - ((EXTRACT(HOUR FROM start_val)::bigint * 60 + EXTRACT(MINUTE FROM start_val)::bigint) * 60000
-                    + trunc(EXTRACT(MILLISECONDS FROM start_val))::bigint);
-        WHEN 'microsecond' THEN
-            RETURN ((EXTRACT(HOUR FROM end_val)::bigint * 60 + EXTRACT(MINUTE FROM end_val)::bigint) * 60000000
-                    + trunc(EXTRACT(MICROSECONDS FROM end_val))::bigint)
-                 - ((EXTRACT(HOUR FROM start_val)::bigint * 60 + EXTRACT(MINUTE FROM start_val)::bigint) * 60000000
-                    + trunc(EXTRACT(MICROSECONDS FROM start_val))::bigint);
-        ELSE
-            RAISE EXCEPTION 'Datepart "%" is not supported for time', datepart USING ERRCODE = '0A000';
-    END CASE;
-END
+) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT pg_catalog.datediff(
+        floci_internal.require_time_datepart(datepart),
+        '2000-01-01'::date + start_val,
+        '2000-01-01'::date + end_val
+    )
 $floci$;
 
 CREATE OR REPLACE FUNCTION pg_catalog.datediff(
     datepart text,
     start_val time with time zone,
     end_val time with time zone
-) RETURNS bigint LANGUAGE plpgsql IMMUTABLE STRICT AS $floci$
-DECLARE
-    unit text := floci_internal.normalize_datepart(datepart);
-BEGIN
-    IF unit NOT IN ('hour', 'minute', 'second', 'millisecond', 'microsecond') THEN
-        RAISE EXCEPTION 'Datepart "%" is not supported for time', datepart USING ERRCODE = '0A000';
-    END IF;
-    RETURN pg_catalog.datediff(
-        unit,
-        ('2000-01-01'::date + start_val) AT TIME ZONE 'UTC',
-        ('2000-01-01'::date + end_val) AT TIME ZONE 'UTC'
-    );
-END
+) RETURNS bigint LANGUAGE sql IMMUTABLE STRICT AS $floci$
+    SELECT pg_catalog.datediff(
+        datepart,
+        (start_val AT TIME ZONE 'UTC')::time without time zone,
+        (end_val AT TIME ZONE 'UTC')::time without time zone
+    )
 $floci$;

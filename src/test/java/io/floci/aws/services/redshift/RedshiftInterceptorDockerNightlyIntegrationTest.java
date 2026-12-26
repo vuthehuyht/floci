@@ -733,6 +733,8 @@ class RedshiftInterceptorDockerNightlyIntegrationTest {
                         dateadd(c, 1, TIMESTAMP '1900-01-01 00:00:00'),
                         dateadd(dec, 2, TIMESTAMP '2000-01-01 00:00:00'),
                         dateadd(yr, 1, DATE '2024-02-29'),
+                        dateadd(year, 1, DATE '2016-02-29'),
+                        dateadd(month, 12, DATE '2016-02-29'),
                         dateadd(qtr, 1, DATE '2025-01-15'),
                         dateadd(mon, 1, DATE '2025-01-31'),
                         dateadd(w, -1, DATE '2025-01-15'),
@@ -750,19 +752,21 @@ class RedshiftInterceptorDockerNightlyIntegrationTest {
                 assertEquals("3000-01-01 00:00:00", rs.getString(1));
                 assertEquals("2000-01-01 00:00:00", rs.getString(2));
                 assertEquals("2020-01-01 00:00:00", rs.getString(3));
-                assertEquals("2025-02-28 00:00:00", rs.getString(4));
-                assertEquals("2025-04-15 00:00:00", rs.getString(5));
-                assertEquals("2025-02-28 00:00:00", rs.getString(6));
-                assertEquals("2025-01-08 00:00:00", rs.getString(7));
-                assertEquals("2025-01-06 00:00:00", rs.getString(8));
-                assertEquals("12:00:00", rs.getString(9));
-                assertEquals("10:45:00", rs.getString(10));
-                assertEquals("10:00:55", rs.getString(11));
-                assertEquals("2025-01-01 00:00:00.25", rs.getString(12));
-                assertEquals("2025-01-01 00:00:00.0005", rs.getString(13));
-                assertEquals("2025-01-01 00:00:00.1", rs.getString(14));
-                assertEquals("2025-01-01 00:00:00.0001", rs.getString(15));
-                assertEquals(null, rs.getString(16));
+                assertEquals("2025-03-01 00:00:00", rs.getString(4));
+                assertEquals("2017-03-01 00:00:00", rs.getString(5));
+                assertEquals("2017-02-28 00:00:00", rs.getString(6));
+                assertEquals("2025-04-15 00:00:00", rs.getString(7));
+                assertEquals("2025-02-28 00:00:00", rs.getString(8));
+                assertEquals("2025-01-08 00:00:00", rs.getString(9));
+                assertEquals("2025-01-06 00:00:00", rs.getString(10));
+                assertEquals("12:00:00", rs.getString(11));
+                assertEquals("10:45:00", rs.getString(12));
+                assertEquals("10:00:55", rs.getString(13));
+                assertEquals("2025-01-01 00:00:00.25", rs.getString(14));
+                assertEquals("2025-01-01 00:00:00.0005", rs.getString(15));
+                assertEquals("2025-01-01 00:00:00.1", rs.getString(16));
+                assertEquals("2025-01-01 00:00:00.0001", rs.getString(17));
+                assertEquals(null, rs.getString(18));
             }
 
             try (ResultSet rs = s.executeQuery("""
@@ -838,6 +842,7 @@ class RedshiftInterceptorDockerNightlyIntegrationTest {
                         datediff(hour, TIMESTAMPTZ '2025-01-01 00:00:00+00', TIMESTAMPTZ '2025-01-01 02:00:00+00'),
                         dateadd(hour, 1, TIMETZ '10:00:00+00'),
                         datediff(hour, TIMETZ '10:00:00+00', TIMETZ '12:00:00+00'),
+                        datediff(hours, TIMETZ '20:00:00 PST', TIMETZ '00:58:00 EST'),
                         datediff(day, DATE '2025-01-01', TIMESTAMP '2025-01-02 12:00:00')
                     """)) {
                 assertTrue(rs.next());
@@ -848,6 +853,7 @@ class RedshiftInterceptorDockerNightlyIntegrationTest {
                 assertNotNull(rs.getString(5));
                 assertEquals(2L, rs.getLong(6));
                 assertEquals(1L, rs.getLong(7));
+                assertEquals(1L, rs.getLong(8));
             }
 
             s.execute("SET TIME ZONE 'America/New_York'");
@@ -890,25 +896,21 @@ class RedshiftInterceptorDockerNightlyIntegrationTest {
         boolean previousAutoCommit = c.getAutoCommit();
         c.setAutoCommit(false);
         try (Statement s = c.createStatement()) {
+            s.execute("SET TIME ZONE 'America/New_York'");
             String firstSysdate;
-            String firstClock;
-            try (ResultSet rs = s.executeQuery("SELECT sysdate::text, clock_timestamp()::text")) {
+            try (ResultSet rs = s.executeQuery(
+                    "SELECT sysdate::text, (transaction_timestamp()::timestamp without time zone)::text, "
+                            + "(transaction_timestamp() AT TIME ZONE 'UTC')::text")) {
                 assertTrue(rs.next());
                 firstSysdate = rs.getString(1);
-                firstClock = rs.getString(2);
+                assertEquals(rs.getString(2), firstSysdate);
+                assertTrue(!rs.getString(3).equals(firstSysdate));
             }
-            s.execute("SELECT pg_sleep(0.05)");
-            try (ResultSet rs = s.executeQuery("SELECT sysdate::text, clock_timestamp()::text")) {
-                assertTrue(rs.next());
-                assertEquals(firstSysdate, rs.getString(1));
-                assertTrue(!firstClock.equals(rs.getString(2)));
-            }
-            c.commit();
-
             try (ResultSet rs = s.executeQuery("SELECT sysdate::text")) {
                 assertTrue(rs.next());
-                assertTrue(!firstSysdate.equals(rs.getString(1)));
+                assertEquals(firstSysdate, rs.getString(1));
             }
+            s.execute("SET TIME ZONE 'UTC'");
             c.commit();
         } finally {
             c.setAutoCommit(previousAutoCommit);

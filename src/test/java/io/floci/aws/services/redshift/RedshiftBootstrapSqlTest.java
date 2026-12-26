@@ -140,6 +140,7 @@ class RedshiftBootstrapSqlTest {
                 "pg_catalog.sysdate()",
                 "floci_internal.normalize_datepart(part text)",
                 "floci_internal.dateadd_interval(datepart text, amount bigint)",
+                "floci_internal.require_time_datepart(datepart text)",
                 "pg_catalog.dateadd(datepart text, amount bigint, value timestamp without time zone)",
                 "pg_catalog.dateadd(datepart text, amount bigint, value date)",
                 "pg_catalog.dateadd(datepart text, amount bigint, value text)",
@@ -162,6 +163,13 @@ class RedshiftBootstrapSqlTest {
         for (String word : RedshiftDateSqlRewriter.SUPPORTED_DATEPART_WORDS) {
             assertTrue(body.contains("'" + word + "'"), "Missing datepart in normalize_datepart: " + word);
         }
+    }
+
+    @Test
+    void sysdateFollowsTheSessionTimeZoneFromTransactionStart() throws IOException {
+        String body = functionBody(bootstrap(), "pg_catalog.sysdate()");
+        assertTrue(body.contains("transaction_timestamp()::timestamp without time zone"));
+        assertFalse(body.contains("AT TIME ZONE 'UTC'"));
     }
 
     private static String functionBody(String sql, String signature) {

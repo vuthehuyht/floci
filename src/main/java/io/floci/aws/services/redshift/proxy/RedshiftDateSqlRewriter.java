@@ -1,6 +1,8 @@
 package io.floci.aws.services.redshift.proxy;
 
-import io.floci.aws.services.redshift.RedshiftSqlLexing;
+import io.floci.aws.services.redshift.RedshiftAuditSql;
+import io.floci.aws.services.redshift.RedshiftAuditSql.Kind;
+import io.floci.aws.services.redshift.RedshiftAuditSql.Token;
 
 import java.util.ArrayDeque;
 import java.util.ArrayList;
@@ -18,9 +20,9 @@ import java.util.Set;
  *   <li>Bare {@code SYSDATE} becomes {@code pg_catalog.sysdate()} (or {@code sysdate()} when
  *       already qualified with {@code pg_catalog.}).</li>
  * </ul>
- * String literals, escape strings, dollar-quoted strings, line/block comments (including nested
- * block comments), quoted identifiers, qualified column reads, parameter references, declarations,
- * and implicit aliases are left untouched.
+ * Tokenization is delegated to {@link RedshiftAuditSql#tokens(String)}, so string literals, escape
+ * strings, dollar-quoted strings, line/block comments (including nested block comments), and quoted
+ * identifiers are handled consistently.
  */
 public final class RedshiftDateSqlRewriter {
 
@@ -86,33 +88,6 @@ public final class RedshiftDateSqlRewriter {
             "global", "local", "temp", "temporary", "unlogged"
     );
 
-    private enum Kind {
-        WORD,
-        QUOTED_IDENT,
-        STRING,
-        NUMBER,
-        LPAREN,
-        RPAREN,
-        LBRACKET,
-        RBRACKET,
-        COMMA,
-        DOT,
-        SEMICOLON,
-        COLON,
-        EQUALS,
-        OP
-    }
-
-    private record Token(Kind kind, int start, int end, String text) {
-        String lower() {
-            return text.toLowerCase(Locale.ROOT);
-        }
-
-        boolean isWord(String expectedLower) {
-            return kind == Kind.WORD && text.equalsIgnoreCase(expectedLower);
-        }
-    }
-
     private record Replacement(int start, int end, String text) {
     }
 
@@ -124,7 +99,7 @@ public final class RedshiftDateSqlRewriter {
             return sql;
         }
 
-        List<Token> tokens = tokenize(sql);
+        List<Token> tokens = RedshiftAuditSql.tokens(sql);
         List<Replacement> replacements = new ArrayList<>();
 
         int depth = 0;
@@ -138,7 +113,6 @@ public final class RedshiftDateSqlRewriter {
         boolean inUpdate = false;
         boolean inUpdateSet = false;
         boolean sawRename = false;
-
         int stmtEnd = findStatementEnd(tokens, 0);
         boolean pgCatalogTableAlias = hasPgCatalogTableAlias(tokens, 0, stmtEnd);
 
@@ -148,7 +122,11 @@ public final class RedshiftDateSqlRewriter {
             Token prev2 = i > 1 ? tokens.get(i - 2) : null;
             Token next = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
 
-            if (tok.kind == Kind.SEMICOLON) {
+            if (tok.kind() == Kind.INVALID) {
+                continue;
+            }
+
+            if (isSymbol(tok, ";")) {
                 depth = 0;
                 inInsertInto = false;
                 sawInsertTableName = false;
@@ -164,15 +142,15 @@ public final class RedshiftDateSqlRewriter {
                 continue;
             }
 
-            if (tok.kind == Kind.LPAREN) {
+            if (isSymbol(tok, "(")) {
                 boolean isInsertColList = inInsertInto && sawInsertTableName && depth == 0
-                        && next != null && next.kind != Kind.LPAREN
-                        && !(next.kind == Kind.WORD && INSERT_QUERY_STARTERS.contains(next.lower()));
-                boolean isUsingColList = prev != null && prev.isWord("using");
-                boolean isOnConflictColList = prev != null && prev.isWord("conflict")
-                        && prev2 != null && prev2.isWord("on");
+                        && !isSymbol(next, "(")
+                        && !(next != null && next.kind() == Kind.WORD
+                                && INSERT_QUERY_STARTERS.contains(lower(next)));
+                boolean isUsingColList = isWord(prev, "using");
+                boolean isOnConflictColList = isWord(prev, "conflict") && isWord(prev2, "on");
                 boolean isUpdateTupleTarget = inUpdateSet && depth == 0
-                        && prev != null && (prev.isWord("set") || prev.kind == Kind.COMMA);
+                        && (isWord(prev, "set") || isSymbol(prev, ","));
                 if (isInsertColList) {
                     inInsertInto = false;
                 }
@@ -180,12 +158,12 @@ public final class RedshiftDateSqlRewriter {
                 if (isInsertColList || isUsingColList || isOnConflictColList || isUpdateTupleTarget) {
                     colNameListDepths.push(depth);
                 }
-                fromExprParenStack.push(prev != null && prev.kind == Kind.WORD
-                        && FROM_EXPRESSION_FUNCTIONS.contains(prev.lower()));
+                fromExprParenStack.push(prev != null && prev.kind() == Kind.WORD
+                        && FROM_EXPRESSION_FUNCTIONS.contains(lower(prev)));
                 continue;
             }
 
-            if (tok.kind == Kind.RPAREN) {
+            if (isSymbol(tok, ")")) {
                 if (!colNameListDepths.isEmpty() && colNameListDepths.peek() == depth) {
                     colNameListDepths.pop();
                 }
@@ -198,65 +176,64 @@ public final class RedshiftDateSqlRewriter {
                 continue;
             }
 
-            if (depth == 0 && tok.kind == Kind.WORD) {
-                String lower = tok.lower();
-                if (lower.equals("insert")) {
+            if (depth == 0 && tok.kind() == Kind.WORD) {
+                String word = lower(tok);
+                if (word.equals("insert")) {
                     inInsertInto = false;
                     sawInsertTableName = false;
-                } else if (lower.equals("into") && prev != null && prev.isWord("insert")) {
+                } else if (word.equals("into") && isWord(prev, "insert")) {
                     inInsertInto = true;
                     sawInsertTableName = false;
                 } else if (inInsertInto) {
-                    if (lower.equals("values") || lower.equals("select") || lower.equals("default")) {
+                    if (word.equals("values") || word.equals("select") || word.equals("default")) {
                         inInsertInto = false;
                         sawInsertTableName = false;
-                    } else if (!lower.equals("only") && prev != null && prev.kind != Kind.DOT) {
+                    } else if (!word.equals("only") && prev != null && !isSymbol(prev, ".")) {
                         sawInsertTableName = true;
                     }
                 }
 
-                if (lower.equals("create")) {
+                if (word.equals("create")) {
                     sawCreate = true;
                     inCreateTable = false;
-                } else if (sawCreate && lower.equals("table")) {
+                } else if (sawCreate && word.equals("table")) {
                     inCreateTable = true;
                     sawCreate = false;
-                } else if (sawCreate && !CREATE_TABLE_MODIFIERS.contains(lower)) {
+                } else if (sawCreate && !CREATE_TABLE_MODIFIERS.contains(word)) {
                     sawCreate = false;
-                } else if (inCreateTable && lower.equals("as")) {
+                } else if (inCreateTable && word.equals("as")) {
                     inCreateTable = false;
                 }
 
-                if (lower.equals("update")
-                        && (prev == null || prev.kind == Kind.SEMICOLON || prev.kind == Kind.RPAREN
-                                || prev.isWord("do"))) {
+                if (word.equals("update")
+                        && (prev == null || isSymbol(prev, ";") || isSymbol(prev, ")") || isWord(prev, "do"))) {
                     inUpdate = true;
                     inUpdateSet = false;
-                } else if (inUpdate && lower.equals("set")) {
+                } else if (inUpdate && word.equals("set")) {
                     inUpdateSet = true;
-                } else if (inUpdateSet && (lower.equals("where") || lower.equals("from") || lower.equals("returning"))) {
+                } else if (inUpdateSet && (word.equals("where") || word.equals("from") || word.equals("returning"))) {
                     inUpdateSet = false;
                     inUpdate = false;
                 }
 
-                if (lower.equals("rename")) {
+                if (word.equals("rename")) {
                     sawRename = true;
                 }
-            } else if (depth == 0 && inInsertInto && (tok.kind == Kind.QUOTED_IDENT)) {
-                if (prev != null && prev.kind != Kind.DOT) {
+            } else if (depth == 0 && inInsertInto && tok.kind() == Kind.IDENTIFIER) {
+                if (prev != null && !isSymbol(prev, ".")) {
                     sawInsertTableName = true;
                 }
             }
 
-            if (tok.kind != Kind.WORD) {
+            if (tok.kind() != Kind.WORD) {
                 continue;
             }
 
-            String lower = tok.lower();
-            if (lower.equals("dateadd") || lower.equals("datediff")) {
+            String word = lower(tok);
+            if (word.equals("dateadd") || word.equals("datediff")) {
                 maybeRewriteDateFunction(tokens, i, replacements);
-            } else if (lower.equals("sysdate")) {
-                boolean skipRenameTarget = sawRename && prev != null && prev.isWord("to");
+            } else if (word.equals("sysdate")) {
+                boolean skipRenameTarget = sawRename && isWord(prev, "to");
                 if (!skipRenameTarget) {
                     boolean inFromExpr = Boolean.TRUE.equals(fromExprParenStack.peek());
                     maybeRewriteSysdate(tokens, i, depth, !colNameListDepths.isEmpty(), inFromExpr,
@@ -277,22 +254,23 @@ public final class RedshiftDateSqlRewriter {
         }
         Token prev = i > 0 ? tokens.get(i - 1) : null;
         if (prev != null) {
-            if (prev.kind == Kind.DOT && !isPgCatalogQualified(tokens, i)) {
+            if (isSymbol(prev, ".") && !isPgCatalogQualified(tokens, i)) {
                 return;
             }
-            if (prev.isWord("function") || prev.isWord("procedure")) {
+            if (isWord(prev, "function") || isWord(prev, "procedure")) {
                 return;
             }
         }
         Token open = tokens.get(i + 1);
         Token part = tokens.get(i + 2);
         Token comma = tokens.get(i + 3);
-        if (open.kind == Kind.LPAREN
-                && part.kind == Kind.WORD
-                && comma.kind == Kind.COMMA
-                && (SUPPORTED_DATEPART_WORDS.contains(part.lower())
-                        || EXTRACT_ONLY_DATEPART_WORDS.contains(part.lower()))) {
-            replacements.add(new Replacement(part.start, part.end, "'" + part.lower() + "'"));
+        String partLower = lower(part);
+        if (isSymbol(open, "(")
+                && part.kind() == Kind.WORD
+                && isSymbol(comma, ",")
+                && (SUPPORTED_DATEPART_WORDS.contains(partLower)
+                        || EXTRACT_ONLY_DATEPART_WORDS.contains(partLower))) {
+            replacements.add(new Replacement(part.start(), part.end(), "'" + partLower + "'"));
         }
     }
 
@@ -311,7 +289,7 @@ public final class RedshiftDateSqlRewriter {
         Token prev2 = i > 1 ? tokens.get(i - 2) : null;
         Token next = i + 1 < tokens.size() ? tokens.get(i + 1) : null;
 
-        if (next != null && (next.kind == Kind.LPAREN || next.kind == Kind.DOT)) {
+        if (isSymbol(next, "(") || isSymbol(next, ".")) {
             return;
         }
         if (inColNameList) {
@@ -319,58 +297,57 @@ public final class RedshiftDateSqlRewriter {
         }
 
         boolean pgCatalogQualified = !pgCatalogTableAlias
-                && prev != null && prev.kind == Kind.DOT && isPgCatalogQualified(tokens, i);
+                && isSymbol(prev, ".") && isPgCatalogQualified(tokens, i);
         if (prev != null) {
-            if (prev.kind == Kind.COLON || (prev.kind == Kind.OP && prev.text.equals("::"))) {
+            if (isSymbol(prev, ":")) {
                 return;
             }
-            if (prev.kind == Kind.DOT && !pgCatalogQualified) {
+            if (isSymbol(prev, ".") && !pgCatalogQualified) {
                 return;
             }
         }
 
-        if (inUpdateSet && depth == 0 && next != null && next.kind == Kind.EQUALS
-                && prev != null && (prev.isWord("set") || prev.kind == Kind.COMMA)) {
+        if (inUpdateSet && depth == 0 && isSymbol(next, "=")
+                && (isWord(prev, "set") || isSymbol(prev, ","))) {
             return;
         }
 
-        if (inCreateTable && depth == 1 && prev != null
-                && (prev.kind == Kind.LPAREN || prev.kind == Kind.COMMA)
-                && next != null && (next.kind == Kind.WORD || next.kind == Kind.QUOTED_IDENT)) {
+        if (inCreateTable && depth == 1
+                && (isSymbol(prev, "(") || isSymbol(prev, ","))
+                && next != null && (next.kind() == Kind.WORD || next.kind() == Kind.IDENTIFIER)) {
             return;
         }
 
         if (prev != null) {
-            if (prev.isWord("from")) {
-                boolean allowedFromExpr = inFromExpr || (prev2 != null && prev2.isWord("distinct"));
+            if (isWord(prev, "from")) {
+                boolean allowedFromExpr = inFromExpr || isWord(prev2, "distinct");
                 if (!allowedFromExpr) {
                     return;
                 }
             } else {
-                if (prev.kind == Kind.WORD && DECLARATION_PREV_KEYWORDS.contains(prev.lower())) {
+                if (prev.kind() == Kind.WORD && DECLARATION_PREV_KEYWORDS.contains(lower(prev))) {
                     return;
                 }
                 // CTE name following a comma: , sysdate AS (...)
-                if (prev.kind == Kind.COMMA && next != null && next.isWord("as")
-                        && i + 2 < tokens.size() && tokens.get(i + 2).kind == Kind.LPAREN) {
+                if (isSymbol(prev, ",") && isWord(next, "as")
+                        && i + 2 < tokens.size() && isSymbol(tokens.get(i + 2), "(")) {
                     return;
                 }
                 // Implicit column or table alias.
-                if (prev.kind == Kind.RPAREN
-                        || prev.kind == Kind.RBRACKET
-                        || prev.kind == Kind.STRING
-                        || prev.kind == Kind.NUMBER
-                        || prev.kind == Kind.QUOTED_IDENT) {
+                if (isSymbol(prev, ")")
+                        || isSymbol(prev, "]")
+                        || prev.kind() == Kind.STRING
+                        || prev.kind() == Kind.IDENTIFIER) {
                     return;
                 }
-                if (prev.kind == Kind.WORD && !EXPRESSION_LEADING_KEYWORDS.contains(prev.lower())) {
+                if (prev.kind() == Kind.WORD && !EXPRESSION_LEADING_KEYWORDS.contains(lower(prev))) {
                     return;
                 }
             }
         }
 
         String replacement = pgCatalogQualified ? "sysdate()" : "pg_catalog.sysdate()";
-        replacements.add(new Replacement(tok.start, tok.end, replacement));
+        replacements.add(new Replacement(tok.start(), tok.end(), replacement));
     }
 
     private static boolean isPgCatalogQualified(List<Token> tokens, int i) {
@@ -379,15 +356,15 @@ public final class RedshiftDateSqlRewriter {
         }
         Token dot = tokens.get(i - 1);
         Token schema = tokens.get(i - 2);
-        if (dot.kind != Kind.DOT || !schema.isWord("pg_catalog")) {
+        if (!isSymbol(dot, ".") || !isWord(schema, "pg_catalog")) {
             return false;
         }
-        return i < 3 || tokens.get(i - 3).kind != Kind.DOT;
+        return i < 3 || !isSymbol(tokens.get(i - 3), ".");
     }
 
     private static int findStatementEnd(List<Token> tokens, int start) {
         for (int i = start; i < tokens.size(); i++) {
-            if (tokens.get(i).kind == Kind.SEMICOLON) {
+            if (isSymbol(tokens.get(i), ";")) {
                 return i;
             }
         }
@@ -397,22 +374,22 @@ public final class RedshiftDateSqlRewriter {
     private static boolean hasPgCatalogTableAlias(List<Token> tokens, int start, int end) {
         for (int i = start; i < end; i++) {
             Token tok = tokens.get(i);
-            if (tok.isWord("as") && i + 1 < end && tokens.get(i + 1).isWord("pg_catalog")) {
+            if (isWord(tok, "as") && i + 1 < end && isWord(tokens.get(i + 1), "pg_catalog")) {
                 return true;
             }
-            if ((tok.isWord("from") || tok.isWord("join")) && i + 1 < end) {
+            if ((isWord(tok, "from") || isWord(tok, "join")) && i + 1 < end) {
                 int cursor = i + 1;
-                if (tokens.get(cursor).isWord("only")) {
+                if (isWord(tokens.get(cursor), "only")) {
                     cursor++;
                 }
                 if (cursor < end && isIdentToken(tokens.get(cursor))) {
                     cursor++;
-                    while (cursor + 1 < end && tokens.get(cursor).kind == Kind.DOT
+                    while (cursor + 1 < end && isSymbol(tokens.get(cursor), ".")
                             && isIdentToken(tokens.get(cursor + 1))) {
                         cursor += 2;
                     }
-                    if (cursor < end && tokens.get(cursor).isWord("pg_catalog")
-                            && !NON_ALIAS_CLAUSE_KEYWORDS.contains(tokens.get(cursor).lower())) {
+                    if (cursor < end && isWord(tokens.get(cursor), "pg_catalog")
+                            && !NON_ALIAS_CLAUSE_KEYWORDS.contains(lower(tokens.get(cursor)))) {
                         return true;
                     }
                 }
@@ -422,7 +399,19 @@ public final class RedshiftDateSqlRewriter {
     }
 
     private static boolean isIdentToken(Token tok) {
-        return tok.kind == Kind.WORD || tok.kind == Kind.QUOTED_IDENT;
+        return tok.kind() == Kind.WORD || tok.kind() == Kind.IDENTIFIER;
+    }
+
+    private static boolean isSymbol(Token tok, String expected) {
+        return tok != null && tok.kind() == Kind.SYMBOL && expected.equals(tok.text());
+    }
+
+    private static boolean isWord(Token tok, String expectedLower) {
+        return tok != null && tok.keyword(expectedLower);
+    }
+
+    private static String lower(Token tok) {
+        return tok.text().toLowerCase(Locale.ROOT);
     }
 
     private static boolean mightContainDateSyntax(String sql) {
@@ -451,127 +440,5 @@ public final class RedshiftDateSqlRewriter {
         }
         sb.append(sql, cursor, sql.length());
         return sb.toString();
-    }
-
-    private static List<Token> tokenize(String sql) {
-        List<Token> tokens = new ArrayList<>();
-        int len = sql.length();
-        int i = 0;
-        while (i < len) {
-            char c = sql.charAt(i);
-            if (Character.isWhitespace(c)) {
-                i++;
-                continue;
-            }
-            if (c == '-' && i + 1 < len && sql.charAt(i + 1) == '-') {
-                int newline = sql.indexOf('\n', i + 2);
-                i = newline < 0 ? len : newline + 1;
-                continue;
-            }
-            if (c == '/' && i + 1 < len && sql.charAt(i + 1) == '*') {
-                i = skipBlockComment(sql, i);
-                continue;
-            }
-            if ((c == 'E' || c == 'e')
-                    && i + 1 < len && sql.charAt(i + 1) == '\''
-                    && (i == 0 || !isIdentPart(sql.charAt(i - 1)))) {
-                int end = skipSingleQuoted(sql, i + 1, true);
-                tokens.add(new Token(Kind.STRING, i, end, sql.substring(i, end)));
-                i = end;
-                continue;
-            }
-            if (c == '\'') {
-                int end = skipSingleQuoted(sql, i, false);
-                tokens.add(new Token(Kind.STRING, i, end, sql.substring(i, end)));
-                i = end;
-                continue;
-            }
-            if (c == '$') {
-                int end = skipDollarQuoted(sql, i);
-                if (end > i) {
-                    tokens.add(new Token(Kind.STRING, i, end, sql.substring(i, end)));
-                    i = end;
-                    continue;
-                }
-            }
-            if (c == '"') {
-                int end = skipDoubleQuoted(sql, i);
-                tokens.add(new Token(Kind.QUOTED_IDENT, i, end, sql.substring(i, end)));
-                i = end;
-                continue;
-            }
-            if (isIdentStart(c)) {
-                int end = i + 1;
-                while (end < len && isIdentPart(sql.charAt(end))) {
-                    end++;
-                }
-                tokens.add(new Token(Kind.WORD, i, end, sql.substring(i, end)));
-                i = end;
-                continue;
-            }
-            if (Character.isDigit(c)) {
-                int end = i + 1;
-                while (end < len && (Character.isDigit(sql.charAt(end)) || sql.charAt(end) == '.')) {
-                    end++;
-                }
-                tokens.add(new Token(Kind.NUMBER, i, end, sql.substring(i, end)));
-                i = end;
-                continue;
-            }
-            if (i + 1 < len) {
-                String two = sql.substring(i, i + 2);
-                if (two.equals("::") || two.equals(":=") || two.equals("<>") || two.equals("!=")
-                        || two.equals("<=") || two.equals(">=") || two.equals("||")) {
-                    tokens.add(new Token(Kind.OP, i, i + 2, two));
-                    i += 2;
-                    continue;
-                }
-            }
-            Kind kind = switch (c) {
-                case '(' -> Kind.LPAREN;
-                case ')' -> Kind.RPAREN;
-                case '[' -> Kind.LBRACKET;
-                case ']' -> Kind.RBRACKET;
-                case ',' -> Kind.COMMA;
-                case '.' -> Kind.DOT;
-                case ';' -> Kind.SEMICOLON;
-                case ':' -> Kind.COLON;
-                case '=' -> Kind.EQUALS;
-                default -> Kind.OP;
-            };
-            tokens.add(new Token(kind, i, i + 1, sql.substring(i, i + 1)));
-            i++;
-        }
-        return tokens;
-    }
-
-    private static int skipBlockComment(String sql, int start) {
-        int end = RedshiftSqlLexing.skipBlockComment(sql, start);
-        return end < 0 ? sql.length() : end;
-    }
-
-    private static int skipSingleQuoted(String sql, int start, boolean escapeString) {
-        return RedshiftSqlLexing.skipQuoted(sql, start, '\'', escapeString);
-    }
-
-    private static int skipDoubleQuoted(String sql, int start) {
-        return RedshiftSqlLexing.skipQuoted(sql, start, '"', false);
-    }
-
-    private static int skipDollarQuoted(String sql, int start) {
-        String tag = RedshiftSqlLexing.dollarDelimiter(sql, start);
-        if (tag == null) {
-            return start;
-        }
-        int close = sql.indexOf(tag, start + tag.length());
-        return close < 0 ? sql.length() : close + tag.length();
-    }
-
-    private static boolean isIdentStart(char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c >= 0x80;
-    }
-
-    private static boolean isIdentPart(char c) {
-        return isIdentStart(c) || (c >= '0' && c <= '9') || c == '$';
     }
 }
