@@ -50,7 +50,7 @@ class RedshiftMlDdlPreparationTest {
         ExternalStatementParser parser = new ExternalStatementParser();
         metadata = new ExternalMetadataWriter(null, new ObjectMapper());
         LambdaUdfEvaluator evaluator = new LambdaUdfEvaluator(functions,
-                new LambdaUdfInvoker(null, null, null, null, null, null));
+                new LambdaUdfInvoker(null, null, null, null, null, null, null));
         preparation = new SpectrumQueryPreparation(
                 new ExternalCatalogRegistry(AccountAwareStorageBackend.inMemory("000000000000")),
                 new KinesisSchemaRegistry(AccountAwareStorageBackend.inMemory("000000000000")),

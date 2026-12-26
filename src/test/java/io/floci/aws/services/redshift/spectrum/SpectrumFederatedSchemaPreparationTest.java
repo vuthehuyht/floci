@@ -71,7 +71,7 @@ class SpectrumFederatedSchemaPreparationTest {
                 new ExternalFunctionRegistry(AccountAwareStorageBackend.<ExternalFunctionBinding>inMemory(ACCOUNT)),
                 new LambdaUdfEvaluator(
                         new ExternalFunctionRegistry(AccountAwareStorageBackend.<ExternalFunctionBinding>inMemory(ACCOUNT)),
-                        new LambdaUdfInvoker(null, null, null, null, null, null)),
+                        new LambdaUdfInvoker(null, null, null, null, null, null, null)),
                 materializer, federatedMaterializer, new ExternalStatementParser(), mock(GlueService.class), metadata,
                 new ExternalCatalogLocks(), views, MskStreamingViews.inMemory(),
                 (accountId, clusterIdentifier) -> null, (statement, session, sql) -> { });
